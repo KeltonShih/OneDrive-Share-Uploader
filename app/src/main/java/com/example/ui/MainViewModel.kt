@@ -33,7 +33,9 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -69,6 +71,11 @@ data class AddFilesResult(
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    companion object {
+        private const val UPLOAD_WORK_NAME = "OneDriveUploader"
+        private val importScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    }
 
     private val context = application.applicationContext
     private val db = AppDatabase.getDatabase(context)
@@ -113,7 +120,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val folderPickerState: StateFlow<FolderPickerUiState> = _folderPickerState
 
     fun triggerWorkManager() {
-        val settings = appSettings.value
+        viewModelScope.launch { enqueueUploadWork() }
+    }
+
+    private suspend fun enqueueUploadWork() {
+        // Read the persisted settings: appSettings.value may still be the initial default
+        // (wifiOnly = false) when nothing is collecting it yet, e.g. right after a share.
+        val settings = dataStoreManager.appSettingsFlow.first()
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(
                 if (settings.wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED
@@ -124,8 +137,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .setConstraints(constraints)
             .build()
 
+        // APPEND_OR_REPLACE: never kill an upload that is already running (REPLACE did, which
+        // restarted large uploads from zero and could upload the same file twice). The appended
+        // request runs after the current one and picks up any jobs still queued.
         WorkManager.getInstance(context)
-            .enqueueUniqueWork("OneDriveUploader", ExistingWorkPolicy.REPLACE, uploadWorkRequest)
+            .enqueueUniqueWork(UPLOAD_WORK_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, uploadWorkRequest)
     }
 
     fun addSelectedFiles(
@@ -133,7 +149,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         destinationId: String? = null,
         onResult: (AddFilesResult) -> Unit
     ) {
-        viewModelScope.launch {
+        // Copying shared files can take a while (large videos, LINE downloads). Run it in a
+        // process-wide scope so it is not aborted when the share activity (noHistory) is
+        // finished because the user switched apps.
+        importScope.launch {
             val settings = dataStoreManager.appSettingsFlow.first()
             val textContext = LocaleHelper.localizedContext(context, settings.languageCode)
             val destination = destinationId
@@ -235,7 +254,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             if (addedCount > 0) {
-                triggerWorkManager()
+                enqueueUploadWork()
             }
             onResult(AddFilesResult(addedCount, failedCount))
         }
@@ -252,7 +271,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 completedAt = null
             )
             repository.updateJob(updated)
-            triggerWorkManager()
+            enqueueUploadWork()
         }
     }
 
@@ -273,7 +292,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun cancelJob(job: UploadJobEntity) {
         viewModelScope.launch {
             repository.markJobCanceled(job.id, "Upload canceled by user.", System.currentTimeMillis())
-            WorkManager.getInstance(context).cancelUniqueWork("OneDriveUploader")
+            // Do not cancel the whole unique work: that would also abort other files. A running
+            // worker notices the CANCELED status on its next progress update, aborts this file,
+            // deletes its cache copy and continues with the rest of the queue.
             if (job.status != UploadStatus.UPLOADING) {
                 try {
                     val file = File(job.localCachePath)
@@ -299,7 +320,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 completedAt = null
             )
             repository.updateJob(updated)
-            triggerWorkManager()
+            enqueueUploadWork()
         }
     }
 
@@ -327,7 +348,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             dataStoreManager.updateWifiOnly(wifiOnly)
             // Trigger work manager in case network constraints shifted and we have pending items
-            triggerWorkManager()
+            enqueueUploadWork()
         }
     }
 

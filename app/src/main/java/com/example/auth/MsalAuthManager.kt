@@ -74,6 +74,10 @@ class MsalAuthManager private constructor(private val context: Context) {
     private val _authStateFlow = MutableStateFlow<AuthState>(AuthState.Uninitialized)
     val authStateFlow: StateFlow<AuthState> = _authStateFlow.asStateFlow()
 
+    // Guards every read-modify-write of the encrypted account list. The upload worker (token
+    // refresh), the folder picker and the settings UI (rename/remove) can touch it concurrently.
+    private val accountsLock = Any()
+
     @Volatile
     private var pendingCallback: ((Result<OneDriveAccount>) -> Unit)? = null
 
@@ -176,8 +180,7 @@ class MsalAuthManager private constructor(private val context: Context) {
                         refreshToken = token.refreshToken,
                         expiresAt = System.currentTimeMillis() + token.expiresInSeconds * 1000L
                     )
-                    upsertStoredAccount(account)
-                    account.toOneDriveAccount()
+                    upsertStoredAccount(account).toOneDriveAccount()
                 }
             }
             clearPendingAuth()
@@ -204,45 +207,61 @@ class MsalAuthManager private constructor(private val context: Context) {
 
         runCatching {
             val token = refreshToken(account.refreshToken)
-            val refreshedAccount = account.copy(
-                accessToken = token.accessToken,
-                refreshToken = token.refreshToken.ifBlank { account.refreshToken },
-                expiresAt = System.currentTimeMillis() + token.expiresInSeconds * 1000L
-            )
-            upsertStoredAccount(refreshedAccount)
-            refreshedAccount.accessToken
+            val expiresAt = System.currentTimeMillis() + token.expiresInSeconds * 1000L
+            synchronized(accountsLock) {
+                // Re-read so a rename/remove made during the network call is not undone.
+                val current = loadStoredAccounts()
+                if (current.any { it.id == accountId }) {
+                    saveStoredAccounts(current.map {
+                        if (it.id == accountId) {
+                            it.copy(
+                                accessToken = token.accessToken,
+                                refreshToken = token.refreshToken.ifBlank { it.refreshToken },
+                                expiresAt = expiresAt
+                            )
+                        } else {
+                            it
+                        }
+                    })
+                }
+            }
+            token.accessToken
         }.onFailure { error ->
             Log.e(TAG, "Token refresh failed for ${account.label}", error)
         }.getOrNull()
     }
 
     fun removeAccount(accountId: String, onResult: (Result<OneDriveAccount>) -> Unit) {
-        val accounts = loadStoredAccounts()
-        val removed = accounts.firstOrNull { it.id == accountId }
+        val removed = synchronized(accountsLock) {
+            val accounts = loadStoredAccounts()
+            accounts.firstOrNull { it.id == accountId }?.also {
+                saveStoredAccounts(accounts.filterNot { it.id == accountId })
+            }
+        }
         if (removed == null) {
             onResult(Result.failure(Exception("Account not found.")))
             refreshAccounts()
             return
         }
-        saveStoredAccounts(accounts.filterNot { it.id == accountId })
         refreshAccounts()
         onResult(Result.success(removed.toOneDriveAccount()))
     }
 
     fun renameAccount(accountId: String, alias: String, onResult: (Result<OneDriveAccount>) -> Unit) {
-        val accounts = loadStoredAccounts()
-        val account = accounts.firstOrNull { it.id == accountId }
-        if (account == null) {
+        val normalizedAlias = alias.trim()
+        val updatedAccount = synchronized(accountsLock) {
+            val accounts = loadStoredAccounts()
+            accounts.firstOrNull { it.id == accountId }
+                ?.let { account -> account.copy(label = normalizedAlias.ifBlank { account.username }) }
+                ?.also { updated ->
+                    saveStoredAccounts(accounts.map { if (it.id == accountId) updated else it })
+                }
+        }
+        if (updatedAccount == null) {
             onResult(Result.failure(Exception("Account not found.")))
             refreshAccounts()
             return
         }
-
-        val normalizedAlias = alias.trim()
-        val updatedAccount = account.copy(
-            label = normalizedAlias.ifBlank { account.username }
-        )
-        saveStoredAccounts(accounts.map { if (it.id == accountId) updatedAccount else it })
         refreshAccounts()
         onResult(Result.success(updatedAccount.toOneDriveAccount()))
     }
@@ -388,18 +407,31 @@ class MsalAuthManager private constructor(private val context: Context) {
             })
         }
         val encrypted = tokenCipher.encrypt(array.toString())
-        prefs.edit().putString(ACCOUNTS_KEY, encrypted).apply()
+        prefs.edit().putString(ACCOUNTS_KEY, encrypted).commit()
     }
 
-    private fun upsertStoredAccount(account: StoredOAuthAccount) {
-        val existing = loadStoredAccounts()
-        val updated = if (existing.any { it.id == account.id }) {
-            existing.map { if (it.id == account.id) account else it }
-        } else {
-            existing + account
+    /**
+     * Inserts or updates an account after an interactive sign-in. A user-chosen alias (label that
+     * differs from the username) survives signing in again with the same account.
+     */
+    private fun upsertStoredAccount(account: StoredOAuthAccount): StoredOAuthAccount =
+        synchronized(accountsLock) {
+            val existing = loadStoredAccounts()
+            val previous = existing.firstOrNull { it.id == account.id }
+            val merged = if (previous != null && previous.label != previous.username) {
+                account.copy(label = previous.label)
+            } else {
+                account
+            }
+            saveStoredAccounts(
+                if (previous != null) {
+                    existing.map { if (it.id == account.id) merged else it }
+                } else {
+                    existing + merged
+                }
+            )
+            merged
         }
-        saveStoredAccounts(updated)
-    }
 
     private fun randomUrlSafe(byteCount: Int): String {
         val bytes = ByteArray(byteCount)

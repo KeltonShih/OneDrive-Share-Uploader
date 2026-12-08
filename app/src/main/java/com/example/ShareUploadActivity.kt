@@ -85,6 +85,8 @@ class ShareUploadActivity : ComponentActivity() {
             }
         }
 
+        // The activity opts out of recreation on configuration changes (see manifest): being
+        // recreated would run handleShareIntent again and queue every shared file a second time.
         handleShareIntent(viewModel)
     }
 

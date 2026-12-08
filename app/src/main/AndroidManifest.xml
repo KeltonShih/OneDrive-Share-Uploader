@@ -39,6 +39,7 @@
         <!-- SHARE MENU INPUT ENTRY POINT -->
         <activity
             android:name=".ShareUploadActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection"
             android:excludeFromRecents="true"
             android:exported="true"
             android:finishOnTaskLaunch="true"

@@ -10,7 +10,6 @@ import android.content.Intent
 import android.os.Build
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import androidx.core.app.NotificationManagerCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkManager
@@ -26,19 +25,30 @@ import com.example.data.model.UploadStatus
 import com.example.util.FileHelper
 import com.example.util.LocaleHelper
 import com.example.util.ProgressRequestBody
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
-import okhttp3.Call
-import okhttp3.ConnectionPool
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
+import java.io.InterruptedIOException
 import java.io.RandomAccessFile
 import java.util.concurrent.TimeUnit
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 class UploadWorker(
     private val context: Context,
@@ -54,8 +64,14 @@ class UploadWorker(
 
         // Chunk size for upload session: must be a multiple of 320 KiB (327,680 bytes)
         // 5 * 320 KiB = 1.6 MiB is an excellent responsive chunk size for mobile.
-        private const val CHUNK_SIZE = 327680 * 5 
+        private const val CHUNK_SIZE = 327680 * 5
+
+        // Graph's simple PUT /content upload accepts files up to 250 MB.
+        private const val SIMPLE_UPLOAD_MAX_BYTES = 250L * 1024 * 1024
     }
+
+    /** The job was canceled or deleted from the UI while this worker was processing it. */
+    private class JobNoLongerActiveException : Exception()
 
     private val db = AppDatabase.getDatabase(context)
     private val repository = db.uploadJobDao()
@@ -70,10 +86,14 @@ class UploadWorker(
         .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
         .build()
 
+    // A single PUT may carry up to 250 MB, which cannot finish within a 90 s call timeout on a
+    // mobile connection. Stalls are still caught by the per-read/write timeouts.
+    private val streamingClient = okHttpClient.newBuilder()
+        .callTimeout(0, TimeUnit.MILLISECONDS)
+        .build()
+
     private val notificationManager =
         context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    @Volatile
-    private var activeCall: Call? = null
     @Volatile
     private var textContext: Context = context
 
@@ -82,90 +102,119 @@ class UploadWorker(
     }
 
     override suspend fun doWork(): Result {
+        // Only one worker of the unique chain runs at a time, so anything still marked
+        // UPLOADING was interrupted (process death, system stop) and must be retried.
+        repository.resetUploadingJobsToQueued(System.currentTimeMillis())
+        if (repository.getNextQueuedJob() == null) {
+            // Nothing to do (e.g. an appended request whose jobs the previous run already handled).
+            return Result.success()
+        }
+
         textContext = LocaleHelper.localizedContext(
             context,
             dataStore.appSettingsFlow.first().languageCode
         )
         // Run as Foreground Service to keep it alive
         setForeground(getForegroundInfo())
-        repository.resetUploadingJobsToQueued(System.currentTimeMillis())
 
-        var loop = true
-        while (loop) {
-            val job = repository.getNextQueuedJob() ?: break
-            
-            // Logically process files
+        var processedCount = 0
+        while (!isStopped) {
+            val queuedJob = repository.getNextQueuedJob() ?: break
+            val now = System.currentTimeMillis()
+            val initializingMessage = t(R.string.upload_stage_initializing)
+            if (repository.claimQueuedJob(queuedJob.id, initializingMessage, now) == 0) {
+                // Canceled or deleted between the query and the claim.
+                continue
+            }
+            val job = queuedJob.copy(
+                status = UploadStatus.UPLOADING,
+                progress = 0,
+                uploadedBytes = 0L,
+                errorMessage = initializingMessage,
+                updatedAt = now
+            )
+            processedCount++
+
             try {
                 Log.d(TAG, "Processing job: ${job.id} - ${job.originalFileName}")
                 processUpload(job)
+            } catch (e: CancellationException) {
+                // The worker itself was stopped (system constraint, user cancel from the
+                // notification). Put the job back in the queue instead of leaving it stuck in
+                // UPLOADING or wrongly marking it as failed.
+                withContext(NonCancellable) {
+                    repository.requeueActiveJob(job.id, System.currentTimeMillis())
+                }
+                throw e
+            } catch (e: JobNoLongerActiveException) {
+                Log.d(TAG, "Job ${job.id} was canceled or removed while uploading")
+                cleanUpInactiveJob(job)
             } catch (e: Exception) {
                 Log.e(TAG, "Job failed with exception: ${job.id}", e)
-                markJobFailed(job, e.localizedMessage ?: e.message ?: t(R.string.error_unknown))
+                val stillActive = markJobFailed(
+                    job,
+                    e.localizedMessage ?: e.message ?: t(R.string.error_unknown)
+                )
+                if (!stillActive) cleanUpInactiveJob(job)
             }
 
             // Small delay to prevent tight spin loops on failure
-            kotlinx.coroutines.delay(500)
+            delay(500)
         }
 
         // Post result summary notification
-        showSummaryNotification()
+        if (processedCount > 0) {
+            showSummaryNotification()
+        }
         return Result.success()
     }
 
     private suspend fun processUpload(job: UploadJobEntity) {
-        // 1. Mark job as UPLOADING
-        val uploadingJob = job.copy(
-            status = UploadStatus.UPLOADING,
-            progress = 0,
-            errorMessage = t(R.string.upload_stage_initializing),
-            updatedAt = System.currentTimeMillis()
-        )
-        repository.updateJob(uploadingJob)
-        updateForegroundNotification(uploadingJob, t(R.string.initializing))
+        updateForegroundNotification(job, t(R.string.initializing))
 
-        // 2. Fetch MSAL Access Token
-        updateJobStage(uploadingJob, t(R.string.upload_stage_get_token))
+        // 1. Fetch access token
+        updateJobStage(job, t(R.string.upload_stage_get_token))
         val token = withTimeoutOrNull(30_000L) {
-            msalAuthManager.getAccessTokenSilently(uploadingJob.driveAccountId)
+            msalAuthManager.getAccessTokenSilently(job.driveAccountId)
         }
         if (token == null) {
             val error = t(
                 R.string.error_account_token_required,
-                uploadingJob.driveAccountLabel ?: t(R.string.no_onedrive_account_selected)
+                job.driveAccountLabel ?: t(R.string.no_onedrive_account_selected)
             )
-            markJobFailed(uploadingJob, error)
+            markJobFailed(job, error)
             return
         }
 
-        val cacheFile = File(uploadingJob.localCachePath)
-        updateJobStage(uploadingJob, t(R.string.upload_stage_checking_cache))
-        if (!cacheFile.exists()) {
-            markJobFailed(uploadingJob, t(R.string.error_cache_missing))
+        val cacheFile = File(job.localCachePath)
+        updateJobStage(job, t(R.string.upload_stage_checking_cache))
+        if (job.localCachePath.isBlank() || !cacheFile.exists()) {
+            markJobFailed(job, t(R.string.error_cache_missing))
             return
         }
 
         val fileLength = cacheFile.length()
         if (fileLength <= 0) {
-            markJobFailed(uploadingJob, t(R.string.error_cache_empty))
+            markJobFailed(job, t(R.string.error_cache_empty))
             return
         }
 
         // Read settings for behavior
         val settings = dataStore.appSettingsFlow.first()
 
-        // 3. Resolve destination URL path
-        val cleanFolder = uploadingJob.targetFolder.trim('/')
-        updateJobStage(uploadingJob, t(R.string.upload_stage_preparing_folder))
+        // 2. Resolve destination URL path
+        val cleanFolder = job.targetFolder.trim('/')
+        updateJobStage(job, t(R.string.upload_stage_preparing_folder))
         ensureFolderPathExists(token, cleanFolder)
-        val encodedPath = buildEncodedPath(cleanFolder, uploadingJob.sanitizedFileName)
-        val selectedConflictBehavior = uploadingJob.conflictChoice ?: settings.conflictBehavior
+        val encodedPath = buildEncodedPath(cleanFolder, job.sanitizedFileName)
+        val selectedConflictBehavior = job.conflictChoice ?: settings.conflictBehavior
 
         if (
             settings.conflictBehavior == ConflictBehavior.ASK &&
-            uploadingJob.conflictChoice == null &&
+            job.conflictChoice == null &&
             targetFileExists(token, encodedPath)
         ) {
-            markJobWaitingForConflict(uploadingJob)
+            markJobWaitingForConflict(job)
             return
         }
 
@@ -176,13 +225,13 @@ class UploadWorker(
             ConflictBehavior.FAIL -> "fail"
         }
 
-        // Decide Upload API: Small PUT (<= 250MB) vs chunked Session (> 250MB)
-        if (fileLength <= 250 * 1024 * 1024) {
-            updateJobStage(uploadingJob, t(R.string.upload_stage_graph))
-            uploadSmallFile(uploadingJob, token, cacheFile, encodedPath, conflictBehaviorStr)
+        // 3. Simple PUT (<= 250 MB) vs chunked upload session (> 250 MB)
+        if (fileLength <= SIMPLE_UPLOAD_MAX_BYTES) {
+            updateJobStage(job, t(R.string.upload_stage_graph))
+            uploadSmallFile(job, token, cacheFile, encodedPath, conflictBehaviorStr)
         } else {
-            updateJobStage(uploadingJob, t(R.string.upload_stage_large_session))
-            uploadLargeFile(uploadingJob, token, cacheFile, encodedPath, conflictBehaviorStr)
+            updateJobStage(job, t(R.string.upload_stage_large_session))
+            uploadLargeFile(job, token, cacheFile, encodedPath, conflictBehaviorStr)
         }
     }
 
@@ -197,7 +246,7 @@ class UploadWorker(
         val url = "https://graph.microsoft.com/v1.0/me/drive/root:/$encodedPath:/content?@microsoft.graph.conflictBehavior=$conflictBehavior"
 
         val mediaType = (job.mimeType ?: "application/octet-stream").toMediaTypeOrNull()
-        
+
         var lastUpdate = 0L
         val progressBody = ProgressRequestBody(file, mediaType) { written, total ->
             val rawProgress = if (total > 0L) ((written * 100) / total).toInt() else 0
@@ -205,18 +254,19 @@ class UploadWorker(
             val now = System.currentTimeMillis()
             if (now - lastUpdate > 500L) {
                 lastUpdate = now
-                val updated = job.copy(
-                    progress = progressPercent,
-                    uploadedBytes = written,
-                    totalBytes = total,
-                    errorMessage = t(R.string.upload_stage_small_progress, progressPercent),
-                    updatedAt = now
-                )
-                // Direct DB update using runBlocking from OkHttp's writer thread pool context
-                kotlinx.coroutines.runBlocking {
-                    repository.updateJob(updated)
-                    updateForegroundNotification(updated, t(R.string.upload_stage_small_progress, progressPercent))
+                val message = t(R.string.upload_stage_small_progress, progressPercent)
+                // Runs on OkHttp's writer thread; Room uses its own executor so this cannot deadlock.
+                val stillActive = runBlocking {
+                    repository.updateActiveJobProgress(
+                        job.id, progressPercent, written, total, message, now
+                    ) > 0
                 }
+                if (!stillActive) {
+                    // Job was canceled/deleted from the UI: abort the request body. An
+                    // InterruptedIOException is not retried by OkHttp.
+                    throw InterruptedIOException("Upload canceled")
+                }
+                updateForegroundNotification(job, message)
             }
         }
 
@@ -226,7 +276,7 @@ class UploadWorker(
             .addHeader("Authorization", "Bearer $token")
             .build()
 
-        executeRequest(request).use { response ->
+        executeRequest(request, streamingClient).use { response ->
             if (response.isSuccessful) {
                 val responseBody = response.body?.string()
                 markJobSuccess(job, parseDriveItemName(responseBody))
@@ -271,7 +321,7 @@ class UploadWorker(
         executeRequest(sessionRequest).use { response ->
             if (response.isSuccessful) {
                 val respJson = JSONObject(response.body?.string() ?: "")
-                uploadUrl = respJson.getString("uploadUrl")
+                uploadUrl = respJson.optString("uploadUrl").takeIf { it.isNotBlank() }
             } else {
                 val errorBody = response.body?.string() ?: ""
                 if (conflictBehavior == "fail" && isNameConflict(response, errorBody)) {
@@ -293,30 +343,26 @@ class UploadWorker(
         // 2. Chunks Loop
         val totalBytes = file.length()
         val buffer = ByteArray(CHUNK_SIZE)
-        val fileReader = RandomAccessFile(file, "r")
         var bytesUploaded: Long = 0
         var uploadedFileName: String? = null
 
-        try {
+        RandomAccessFile(file, "r").use { fileReader ->
             while (bytesUploaded < totalBytes) {
-                if (isStopped) {
-                    markJobFailed(job, t(R.string.error_worker_stopped))
-                    return
-                }
-
                 fileReader.seek(bytesUploaded)
                 val bytesRead = fileReader.read(buffer)
-                if (bytesRead <= 0) break
+                if (bytesRead <= 0) {
+                    throw IOException("Local cache file ended at $bytesUploaded of $totalBytes bytes")
+                }
 
                 val chunkStart = bytesUploaded
                 val chunkEnd = bytesUploaded + bytesRead - 1
 
+                // The upload URL is pre-authenticated; it must not carry the Authorization header.
                 val chunkRequestBody = buffer.toRequestBody("application/octet-stream".toMediaTypeOrNull(), 0, bytesRead)
                 val chunkRequest = Request.Builder()
                     .url(destinationUrl)
                     .put(chunkRequestBody)
                     .addHeader("Content-Range", "bytes $chunkStart-$chunkEnd/$totalBytes")
-                    .addHeader("Content-Length", bytesRead.toString())
                     .build()
 
                 executeRequest(chunkRequest).use { chunkResponse ->
@@ -326,43 +372,58 @@ class UploadWorker(
                         if (code == 200 || code == 201) {
                             uploadedFileName = parseDriveItemName(responseBody)
                         }
-                        bytesUploaded += bytesRead
-                        val rawProgress = ((bytesUploaded * 100) / totalBytes).toInt()
-                        val progressPercent = rawProgress.coerceAtMost(99)
-                        val updated = job.copy(
-                            progress = progressPercent,
-                            uploadedBytes = bytesUploaded,
-                            totalBytes = totalBytes,
-                            errorMessage = if (rawProgress >= 100) {
-                                t(R.string.upload_stage_finalizing)
-                            } else {
-                                t(R.string.upload_stage_chunk_progress, progressPercent)
-                            },
-                            updatedAt = System.currentTimeMillis()
-                        )
-                        repository.updateJob(updated)
-                        updateForegroundNotification(
-                            updated,
-                            if (rawProgress >= 100) {
-                                t(R.string.notification_finalizing)
-                            } else {
-                                t(R.string.upload_stage_chunk_progress, progressPercent)
-                            }
-                        )
                     } else {
                         val errorBody = chunkResponse.body?.string() ?: ""
-                        val chunkError = t(R.string.error_chunk_failed, chunkResponse.message, errorBody)
-                        markJobFailed(job, chunkError)
+                        // With conflictBehavior=fail Graph reports the name conflict when the
+                        // last chunk is committed.
+                        if (conflictBehavior == "fail" && isNameConflict(chunkResponse, errorBody)) {
+                            markJobWaitingForConflict(job)
+                        } else {
+                            val chunkError = t(R.string.error_chunk_failed, chunkResponse.message, errorBody)
+                            markJobFailed(job, chunkError)
+                        }
                         return
                     }
                 }
-            }
 
-            // Finish
-            markJobSuccess(job, uploadedFileName)
-        } finally {
-            try { fileReader.close() } catch (ignored: Exception) {}
+                bytesUploaded += bytesRead
+                val rawProgress = ((bytesUploaded * 100) / totalBytes).toInt()
+                val progressPercent = rawProgress.coerceAtMost(99)
+                val message = if (rawProgress >= 100) {
+                    t(R.string.upload_stage_finalizing)
+                } else {
+                    t(R.string.upload_stage_chunk_progress, progressPercent)
+                }
+                val stillActive = repository.updateActiveJobProgress(
+                    job.id,
+                    progressPercent,
+                    bytesUploaded,
+                    totalBytes,
+                    message,
+                    System.currentTimeMillis()
+                ) > 0
+                if (!stillActive) {
+                    if (bytesUploaded < totalBytes) {
+                        // Discard the partially uploaded session (best effort).
+                        runCatching {
+                            executeRequest(Request.Builder().url(destinationUrl).delete().build()).close()
+                        }
+                    }
+                    throw JobNoLongerActiveException()
+                }
+                updateForegroundNotification(
+                    job,
+                    if (rawProgress >= 100) {
+                        t(R.string.notification_finalizing)
+                    } else {
+                        t(R.string.upload_stage_chunk_progress, progressPercent)
+                    }
+                )
+            }
         }
+
+        // Finish
+        markJobSuccess(job, uploadedFileName)
     }
 
     private fun buildEncodedPath(cleanFolder: String, fileName: String): String {
@@ -414,7 +475,7 @@ class UploadWorker(
         }
     }
 
-    private fun targetFileExists(token: String, encodedPath: String): Boolean {
+    private suspend fun targetFileExists(token: String, encodedPath: String): Boolean {
         val request = Request.Builder()
             .url("https://graph.microsoft.com/v1.0/me/drive/root:/$encodedPath?\$select=id,name")
             .get()
@@ -432,71 +493,73 @@ class UploadWorker(
     }
 
     private suspend fun markJobSuccess(job: UploadJobEntity, uploadedFileName: String?) {
-        val successJob = job.copy(
-            status = UploadStatus.SUCCESS,
-            progress = 100,
-            errorMessage = null,
-            uploadedFileName = uploadedFileName ?: job.uploadedFileName,
-            updatedAt = System.currentTimeMillis(),
-            completedAt = System.currentTimeMillis()
-        )
-        repository.updateJob(successJob)
-        
-        // Delete local cache file
+        // Also applies if the user hit "cancel" after the bytes were already committed: the file
+        // is on OneDrive, so the record should say so.
+        repository.markActiveJobSuccess(job.id, uploadedFileName, System.currentTimeMillis())
+        deleteCacheFile(job)
+    }
+
+    /** Returns false when the job is no longer active (canceled/deleted) and was left untouched. */
+    private suspend fun markJobFailed(job: UploadJobEntity, error: String): Boolean {
+        return repository.markActiveJobFailed(job.id, error, System.currentTimeMillis()) > 0
+    }
+
+    private suspend fun markJobWaitingForConflict(job: UploadJobEntity) {
+        val updated = repository.markActiveJobWaitingConflict(
+            job.id,
+            t(R.string.conflict_waiting_message),
+            System.currentTimeMillis()
+        ) > 0
+        if (updated) {
+            showConflictNotification(job)
+        } else {
+            cleanUpInactiveJob(job)
+        }
+    }
+
+    private suspend fun updateJobStage(job: UploadJobEntity, message: String) {
+        if (repository.updateActiveJobStage(job.id, message, System.currentTimeMillis()) == 0) {
+            throw JobNoLongerActiveException()
+        }
+    }
+
+    /** Deletes the local copy of a job that was canceled or deleted while it was in flight. */
+    private suspend fun cleanUpInactiveJob(job: UploadJobEntity) {
+        val status = repository.getJobStatus(job.id)
+        if (status == null || status == UploadStatus.CANCELED.name) {
+            deleteCacheFile(job)
+        }
+    }
+
+    private fun deleteCacheFile(job: UploadJobEntity) {
+        if (job.localCachePath.isBlank()) return
         try {
-            val file = File(successJob.localCachePath)
+            val file = File(job.localCachePath)
             if (file.exists()) file.delete()
         } catch (e: Exception) {
             Log.e(TAG, "Error deleting cache file", e)
         }
     }
 
-    private suspend fun markJobFailed(job: UploadJobEntity, error: String) {
-        val failedJob = job.copy(
-            status = UploadStatus.FAILED,
-            errorMessage = error,
-            retryCount = job.retryCount + 1,
-            updatedAt = System.currentTimeMillis(),
-            completedAt = null
-        )
-        repository.updateJob(failedJob)
-    }
-
-    private suspend fun markJobWaitingForConflict(job: UploadJobEntity) {
-        val waitingJob = job.copy(
-            status = UploadStatus.WAITING_CONFLICT,
-            progress = 0,
-            uploadedBytes = 0L,
-            errorMessage = t(R.string.conflict_waiting_message),
-            updatedAt = System.currentTimeMillis(),
-            completedAt = null
-        )
-        repository.updateJob(waitingJob)
-        showConflictNotification(waitingJob)
-    }
-
-    private suspend fun updateJobStage(job: UploadJobEntity, message: String) {
-        repository.updateJob(
-            job.copy(
-                errorMessage = message,
-                updatedAt = System.currentTimeMillis()
-            )
-        )
-    }
-
-    private fun executeRequest(request: Request): Response {
-        if (isStopped) {
-            throw InterruptedException("Upload was cancelled")
-        }
-        val call = okHttpClient.newCall(request)
-        activeCall = call
-        return try {
-            call.execute()
-        } finally {
-            if (activeCall === call) {
-                activeCall = null
+    /**
+     * Executes the request asynchronously so that stopping the worker (coroutine cancellation)
+     * actually aborts the in-flight HTTP call instead of letting it run to completion.
+     */
+    private suspend fun executeRequest(
+        request: Request,
+        client: OkHttpClient = okHttpClient
+    ): Response = suspendCancellableCoroutine { continuation ->
+        val call = client.newCall(request)
+        continuation.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                continuation.resumeWithException(e)
             }
-        }
+
+            override fun onResponse(call: Call, response: Response) {
+                continuation.resume(response) { _ -> response.close() }
+            }
+        })
     }
 
     private fun parseErrorMessage(response: Response, body: String): String {
@@ -574,7 +637,7 @@ class UploadWorker(
             .build()
     }
 
-    private suspend fun updateForegroundNotification(currentJob: UploadJobEntity, detail: String) {
+    private fun updateForegroundNotification(currentJob: UploadJobEntity, detail: String) {
         val title = t(R.string.notification_uploading_title)
         val text = t(R.string.notification_file_detail, currentJob.originalFileName, detail)
         
